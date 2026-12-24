@@ -1,63 +1,105 @@
-import os, tempfile, shutil
-from flask import Flask, request, send_file, jsonify, after_this_request
-from flask_cors import CORS
+import os
+import tempfile
+from flask import Flask, request, jsonify, send_file, render_template_string
 import yt_dlp
 
 app = Flask(__name__)
-CORS(app)
 
-@app.route("/", methods=["GET"])
+HTML_PAGE = """
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Convertitore Video</title>
+  <style>
+    body { font-family: sans-serif; background: #0f172a; color: #f8fafc; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+    .box { width: 100%; max-width: 460px; background: #1e293b; padding: 24px; border-radius: 14px; }
+    input { width: 100%; padding: 12px; border-radius: 8px; border: 0; margin-bottom: 12px; box-sizing: border-box; }
+    .row { display: flex; gap: 10px; }
+    button { flex: 1; padding: 12px; border: 0; border-radius: 8px; font-weight: 700; cursor: pointer; }
+    #status { margin-top: 12px; font-size: 14px; color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>Convertitore Video</h2>
+    <input id="url" type="url" placeholder="Incolla link YouTube o TikTok" required />
+    <div class="row">
+      <button onclick="startConvert('mp3')">Scarica MP3</button>
+      <button onclick="startConvert('mp4')">Scarica MP4</button>
+    </div>
+    <div id="status"></div>
+  </div>
+  <script>
+    async function startConvert(format) {
+      const url = document.getElementById('url').value.trim();
+      const status = document.getElementById('status');
+      if (!url) { status.textContent = 'Inserisci un link.'; return; }
+      status.textContent = 'Conversione in corso... (se era in pausa può volerci fino a 1 min)';
+      try {
+        const res = await fetch('/convert', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, format })
+        });
+        if (!res.ok) { status.textContent = 'Errore durante la conversione.'; return; }
+        const blob = await res.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `video.${format}`;
+        a.click();
+        status.textContent = 'Download avviato.';
+      } catch (e) {
+        status.textContent = 'Errore di rete.';
+      }
+    }
+  </script>
+</body>
+</html>
+"""
+
+@app.get("/")
 def home():
-    return jsonify({"status": "ok"})
+    return render_template_string(HTML_PAGE)
 
-@app.post("/converti")
-def converti():
-    data = request.get_json(force=True)
-    url = data.get("url", "").strip()
-    fmt = data.get("format", "mp3").lower()
-    if not url:
-        return jsonify({"error": "Manca il link"}), 400
-    if fmt not in ("mp3", "mp4"):
-        return jsonify({"error": "Formato non valido"}), 400
+@app.post("/convert")
+def convert():
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    fmt = (data.get("format") or "mp3").lower()
+    if not url or fmt not in ("mp3", "mp4"):
+        return jsonify({"error": "Richiesta non valida"}), 400
 
-    tmp_dir = tempfile.mkdtemp()
-    out_tmpl = os.path.join(tmp_dir, "output.%(ext)s")
+    tmpdir = tempfile.mkdtemp()
+    out_tmpl = os.path.join(tmpdir, "output.%(ext)s")
 
+    ydl_opts = {
+        "outtmpl": out_tmpl,
+        "noplaylist": True,
+        "quiet": True,
+    }
     if fmt == "mp3":
-        opts = {
+        ydl_opts.update({
             "format": "bestaudio/best",
-            "outtmpl": out_tmpl,
-            "noplaylist": True,
             "postprocessors": [{
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
                 "preferredquality": "192",
             }],
-        }
+        })
     else:
-        opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "outtmpl": out_tmpl,
-            "noplaylist": True,
-            "merge_output_format": "mp4",
-        }
+        ydl_opts.update({
+            "format": "best[ext=mp4]/best",
+        })
 
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            path = ydl.prepare_filename(info)
-            if fmt == "mp3":
-                path = os.path.splitext(path)[0] + ".mp3"
-
-        @after_this_request
-        def cleanup(response):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return response
-
-        return send_file(path, as_attachment=True, download_name=f"download.{fmt}")
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+        final_file = os.path.join(tmpdir, f"output.{fmt}")
+        if not os.path.exists(final_file):
+            files = [os.path.join(tmpdir, f) for f in os.listdir(tmpdir)]
+            final_file = files[0]
+        return send_file(final_file, as_attachment=True, download_name=f"convertito.{fmt}")
     except Exception as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
         return jsonify({"error": str(e)}), 500
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
